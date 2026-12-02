@@ -4,14 +4,16 @@
 
 ## Установка
 
-AWGM RC4 проверен на Ubuntu 26.04 LTS x86_64. Выполните в SSH-сессии на VPS.
+На чистой Ubuntu 26.04 LTS x86_64 выполните в SSH-сессии VPS.
 
 ```bash
-installer=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' 'https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.4/install-awgm.sh' -o "$installer" && sudo bash "$installer"
+installer=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/bazaproject/awgm/main/install-awgm.sh' -o "$installer" && sudo bash "$installer"
 ```
 
-Мастер предложит создать новый VPN, восстановить его из резервной копии или открыть главное меню. После установки меню открывается командой `sudo awgm`.
+Эта команда использует постоянный адрес установщика. Текущий комплект — `1.0.0-rc.5`.
 
-Для проверки комплекта и параметров Ubuntu добавьте `--check` в конец команды.
+Введите `INSTALL`, чтобы подтвердить установку. Мастер предложит создать новый VPN, восстановить его из резервной копии или открыть главное меню. Чтобы проверить комплект и параметры Ubuntu, добавьте `--check` в конец команды.
 
-Комплект, контрольные суммы и соответствующие исходники WG-Easy доступны на [странице выпуска AWGM RC4](https://github.com/bazaproject/awgm/releases/tag/v1.0.0-rc.4).
+После установки запустите `sudo awgm`. Пункт **6. Веб-панель WG-Easy** показывает команду SSH-туннеля и адрес панели в браузере.
+
+Комплект, контрольные суммы и соответствующие исходники WG-Easy доступны в [файлах GitHub](https://github.com/bazaproject/awgm/releases/tag/v1.0.0-rc.4).
