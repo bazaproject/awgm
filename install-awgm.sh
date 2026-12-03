@@ -3,9 +3,9 @@
 set -Eeuo pipefail
 umask 077
 
-RELEASE_VERSION='1.0.0-rc.6'
-BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.4/awgm-bundle-1.0.0-rc.6.tar'
-BUNDLE_SHA256='5ed17f6b1193bcf6c69da2dc30508336f7460d52070bf76518cd1d6b1ca1e566'
+RELEASE_VERSION='1.0.0-rc.7'
+BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.4/awgm-bundle-1.0.0-rc.7.tar'
+BUNDLE_SHA256='0dbfa26cd6b8b89d32d34ef421c182820b3f8645d186cf52bc34f263213e9b56'
 INSTALL_DIR="/opt/awg-easy-manager"
 MENU_COMMAND="/usr/local/bin/awgm"
 
