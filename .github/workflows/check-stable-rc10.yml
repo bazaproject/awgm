@@ -1,0 +1,81 @@
+name: Check public AWGM RC10 installation
+on:
+  push:
+    branches: ['release/awgm-1.0.0-rc.10']
+    paths: ['.github/workflows/check-stable-rc10.yml']
+permissions:
+  contents: read
+jobs:
+  stable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and verify the stable URL from the README
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          url='https://raw.githubusercontent.com/bazaproject/awgm/main/install-awgm.sh'
+          expected='931e5570058ca768b0419ae735e6beb0f08eeff4aabb8a75ab7996c0bf40d56d'
+          for attempt in {1..18}; do
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 "$url" -o install-awgm.sh
+            if echo "$expected  install-awgm.sh" | sha256sum --check; then break; fi
+            sleep 15
+          done
+          echo "$expected  install-awgm.sh" | sha256sum --check
+          grep -Fx "RELEASE_VERSION='1.0.0-rc.10'" install-awgm.sh
+          bash -n install-awgm.sh
+          bash install-awgm.sh --check
+          test ! -e /opt/awg-easy-manager
+          test ! -e /usr/local/bin/awgm
+      - name: Install from the public URL on the clean runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo -n sed -i 's|http://archive.ubuntu.com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          printf 'INSTALL\n0\n0\n' | sudo -n bash install-awgm.sh > install.log
+          grep -F 'ПЕРВЫЙ ЗАПУСК AWGM' install.log
+          test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.10'
+          printf '5\n0\n0\n' | sudo -n env COLUMNS=110 /usr/local/bin/awgm > menu.log
+          grep -F '[4] Обфускация I1–I5' menu.log
+          printf '0\n' | sudo -n bash install-awgm.sh > repeat.log
+          grep -F 'AWGM уже установлен (1.0.0-rc.10)' repeat.log
+      - name: Exercise the installed defaults, repair and verification
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd /opt/awg-easy-manager
+          sudo -n python3 -B - <<'PY'
+          from modules import awg_obfuscation as ob
+          from unittest.mock import patch
+          import tempfile, sqlite3
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as d:
+              ob.DATABASE=Path(d)/'wg-easy.db'
+              ob.BACKUP_DIR=Path(d)
+              db=sqlite3.connect(ob.DATABASE)
+              db.executescript("""
+                  CREATE TABLE user_configs_table(id,default_i1,default_i2,default_i3,default_i4,default_i5,updated_at);
+                  INSERT INTO user_configs_table(id) VALUES ('wg0');
+                  CREATE TABLE clients_table(id,interface_id,i1,i2,i3,i4,i5,updated_at);
+              """)
+              ob.initialize_client_defaults()
+              defaults,_ = ob._read(db)
+              assert all(defaults)
+              db.executescript("""
+                  INSERT INTO clients_table SELECT 1,id,default_i1,default_i2,default_i3,default_i4,default_i5,NULL FROM user_configs_table;
+                  INSERT INTO clients_table(id,interface_id,i1) VALUES (2,'wg0','<r 15>');
+              """)
+              with patch.object(ob,'confirm_action',return_value=True) as prompt:
+                  assert ob.manage_obfuscation()
+                  assert ob.manage_obfuscation()
+                  prompt.assert_called_once()
+              assert ob._read(db)==(defaults,{1:defaults,2:('<r 15>',*defaults[1:])})
+              assert db.execute('pragma integrity_check').fetchone()==('ok',)
+              db.close()
+          PY
