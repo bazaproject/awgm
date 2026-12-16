@@ -1,0 +1,123 @@
+name: AWGM RC10 release
+on:
+  push:
+    branches: ['release/awgm-1.0.0-rc.10']
+    paths: ['.github/workflows/rc10.yml', 'bootstrap.sh', 'rc10.patch', 'build-rc10.sh', 'manifest.txt']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 14
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble and verify RC10
+        id: build
+        run: bash build-rc10.sh
+      - name: Install AWGM on a clean Ubuntu VPS image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          out="$RUNNER_TEMP/awgm-release"
+          installer="$out/install-awgm.sh"
+          bundle="$out/awgm-bundle.tar"
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:26.04
+          test ! -e /opt/awg-easy-manager
+          test ! -e /usr/local/bin/awgm
+          bash "$installer" --check --bundle "$bundle"
+          test ! -e /opt/awg-easy-manager
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo -n sed -i 's|http://archive.ubuntu.com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          printf 'INSTALL\n0\n0\n' | sudo -n bash "$installer" --bundle "$bundle" |
+            tee "$RUNNER_TEMP/awgm-rc10-install.log"
+          grep -F 'ПЕРВЫЙ ЗАПУСК AWGM' "$RUNNER_TEMP/awgm-rc10-install.log"
+          test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.10'
+          printf '0\n' | sudo -n env COLUMNS=80 /usr/local/bin/awgm >"$RUNNER_TEMP/awgm-rc10-root.log"
+          grep -F '█████' "$RUNNER_TEMP/awgm-rc10-root.log"
+          grep -F 'by BazaProject' "$RUNNER_TEMP/awgm-rc10-root.log"
+          order=$(grep -oE '^  \[[1-6]\]' "$RUNNER_TEMP/awgm-rc10-root.log" | tr -d ' []' | paste -sd ',' -)
+          test "$order" = '1,2,3,4,5,6'
+
+          printf '6\n3\n\n5\n0\n\n0\n0\n' | sudo -n /usr/local/bin/awgm |
+            tee "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[1] Включить или проверить HTTPS по IP' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[2] Отключить HTTPS-прокси AWGM' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[4] Включить или проверить HTTPS по домену' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[5] Использовать существующий прокси' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[1] Подготовить конфиг для Nginx' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F '[2] Подготовить конфиг для Caddy' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          grep -F 'http://127.0.0.1:51831' "$RUNNER_TEMP/awgm-rc10-menu.log"
+          if grep -F 'Гостевые профили' "$RUNNER_TEMP/awgm-rc10-menu.log"; then
+            exit 1
+          fi
+
+          printf '5\n3\n0\n0\n0\n' | sudo -n /usr/local/bin/awgm |
+            tee "$RUNNER_TEMP/awgm-rc10-uninstall.log"
+          grep -F '[3] Удалить только AWGM' "$RUNNER_TEMP/awgm-rc10-uninstall.log"
+          grep -F '[4] Удалить AWGM и VPN' "$RUNNER_TEMP/awgm-rc10-uninstall.log"
+
+          grep -F '[4] Обфускация I1–I5' "$RUNNER_TEMP/awgm-rc10-uninstall.log"
+          cd /opt/awg-easy-manager
+          sudo -n python3 -B - <<'PY'
+          import sqlite3, tempfile
+          from pathlib import Path
+          from modules import awg_obfuscation as ob
+          with tempfile.TemporaryDirectory() as temp:
+              ob.DATABASE = Path(temp)/"wg-easy.db"
+              db = sqlite3.connect(ob.DATABASE)
+              db.executescript("""
+                  CREATE TABLE user_configs_table(id,default_i1,default_i2,default_i3,default_i4,default_i5,updated_at);
+                  INSERT INTO user_configs_table(id) VALUES ('wg0');
+                  CREATE TABLE clients_table(id,interface_id,i1,i2,i3,i4,i5,updated_at);
+              """)
+              ob.initialize_client_defaults()
+              assert all(ob._read(db)[0])
+              assert ob.manage_obfuscation()
+          PY
+
+
+  publish:
+    needs: verify
+    if: github.repository == 'bazaproject/awgm' && github.ref == 'refs/heads/release/awgm-1.0.0-rc.10'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rebuild without intermediate artifact storage
+        id: build
+        run: bash build-rc10.sh
+      - name: Publish only byte-identical verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.verify.outputs.digest }}
+          ACTUAL: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$EXPECTED" == "$ACTUAL" ]]
+          cd "$RUNNER_TEMP/awgm-release"
+          sha256sum -c SHA256SUMS
+          gh release create v1.0.0-rc.10 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "AWGM 1.0.0-rc.10" --notes-file "$GITHUB_WORKSPACE/notes.md" install-awgm.sh awgm-bundle.tar SHA256SUMS wg-easy-patched-source.tar.gz
+  check-public:
+    needs: [verify, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check installer from the public release
+        run: |
+          set -Eeuo pipefail
+          base=https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.10
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors "$base/install-awgm.sh" -o install-awgm.sh
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors "$base/SHA256SUMS" -o SHA256SUMS
+          echo '${{ needs.verify.outputs.digest }}  SHA256SUMS' | sha256sum -c -
+          grep '  install-awgm.sh$' SHA256SUMS | sha256sum -c -
+          bash install-awgm.sh --check

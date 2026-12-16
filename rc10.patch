@@ -1,0 +1,282 @@
+diff --git a/install.sh b/install.sh
+index e0a6dfc..a71f317 100644
+--- a/install.sh
++++ b/install.sh
+@@ -47,6 +47,7 @@ fi
+ for file in \
+     manager.py \
+     modules/__init__.py \
++    modules/awg_obfuscation.py \
+     modules/first_run.py \
+     modules/panel_access.py \
+     modules/panel_external_proxy.py \
+diff --git a/manager.py b/manager.py
+index d0888fa..666d54a 100644
+--- a/manager.py
++++ b/manager.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ 
++from modules.awg_obfuscation import manage_obfuscation
+ from modules.preflight import check_system
+ from modules.docker import install_docker
+ from modules.amnezia import install_amnezia
+@@ -146,6 +147,9 @@ def main(select_choice=None):
+             elif choice == "16":
+                 synchronize_live_ports()
+ 
++            elif choice == "obfuscation":
++                manage_obfuscation()
++
+             elif choice == "panel_access":
+                 show_panel_access()
+ 
+diff --git a/modules/awg_obfuscation.py b/modules/awg_obfuscation.py
+new file mode 100644
+index 0000000..0561cf2
+--- /dev/null
++++ b/modules/awg_obfuscation.py
+@@ -0,0 +1,154 @@
++"""WG-Easy 15.5 client defaults. No server keys or live interface changes."""
++
++import json
++import os
++import secrets
++import sqlite3
++import tempfile
++from contextlib import closing
++from pathlib import Path
++
++from modules.confirmation import confirm_action
++from modules.environment import is_wsl
++from modules.prepared_publish import _restore_lock
++from modules.wg_easy import DATA_DIR
++
++
++DATABASE = DATA_DIR / "wg-easy.db"
++BACKUP_DIR = Path("/root")
++
++
++def generate_profile():
++    """Keep the tested packet layout, with fresh binary fields per installation."""
++    token = secrets.token_hex
++    return (
++        f"<b 0xc10000000112{token(18)}0d{token(13)}00409b{token(2)}><rc 19><t><r 130>",
++        f"<t><b 0x{token(8)}><r 500><rc 7><rd 6>",
++        f"<t><r 500><b 0x{token(15)}><rc 11><rd 8>",
++        f"<b 0x{token(13)}><t><rc 4><r 500><rd 4>",
++        f"<rc 7><b 0x{token(5)}><r 500><t><rd 4>",
++    )
++
++
++def _connect(mode):
++    path = DATABASE
++    if (not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1
++            or any(Path(str(path) + ext).is_symlink() for ext in ("-wal", "-shm", "-journal"))):
++        raise RuntimeError("Проверьте файл базы WG-Easy и путь к нему.")
++    return sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=5)
++
++
++def _read(db):
++    template = db.execute("""
++        SELECT default_i1, default_i2, default_i3, default_i4, default_i5
++        FROM user_configs_table WHERE id='wg0'
++    """).fetchone()
++    if template is None:
++        raise RuntimeError("В базе WG-Easy нет шаблона wg0.")
++    clients = {
++        row[0]: row[1:] for row in db.execute("""
++            SELECT id, i1, i2, i3, i4, i5 FROM clients_table
++            WHERE interface_id='wg0' ORDER BY id
++        """)
++    }
++    for values in (template, *clients.values()):
++        if any(v is not None and (not isinstance(v, str) or not v.isprintable()) for v in values):
++            raise RuntimeError("Недопустимый тип или управляющий символ в I1–I5.")
++    return template, clients
++
++
++def _fill(values, defaults):
++    return tuple(v if v and v.strip() else new for v, new in zip(values, defaults))
++
++
++def _save_previous(template, clients):
++    # Only the previous I-fields, never the WireGuard credentials.
++    with tempfile.NamedTemporaryFile(
++        "w", dir=BACKUP_DIR, prefix="awgm-I-", suffix=".json", delete=False,
++    ) as stream:
++        json.dump({"wg0": template, "clients": clients}, stream)
++        stream.flush()
++        os.fsync(stream.fileno())
++    return stream.name
++
++
++def _apply(*, fresh=False, expected=None):
++    with closing(_connect("rw")) as db, db:
++        db.execute("PRAGMA trusted_schema=OFF")
++        db.execute("BEGIN IMMEDIATE")
++        template, clients = _read(db)
++        if fresh and clients:
++            raise RuntimeError("Уже есть клиенты wg0. Автонастройка отменена.")
++        if not fresh and (template, clients) != expected:
++            raise RuntimeError("Данные изменились. Проверьте план ещё раз.")
++
++        profile = _fill(template, generate_profile())
++        updated = {cid: _fill(values, profile) for cid, values in clients.items()}
++        changed = {cid: old for cid, old in clients.items() if old != updated[cid]}
++        if template == profile and not changed:
++            return 0
++        if not fresh:
++            print("[КОПИЯ] Прежние I-поля сохранены в", _save_previous(template, changed))
++        if template != profile:
++            db.execute("""
++                UPDATE user_configs_table SET
++                    default_i1=?, default_i2=?, default_i3=?, default_i4=?, default_i5=?,
++                    updated_at=CURRENT_TIMESTAMP WHERE id='wg0'
++            """, profile)
++        db.executemany("""
++            UPDATE clients_table SET i1=?, i2=?, i3=?, i4=?, i5=?, updated_at=CURRENT_TIMESTAMP
++            WHERE interface_id='wg0' AND id=?
++        """, ((*updated[cid], cid) for cid in changed))
++        if _read(db) != (profile, updated):
++            raise RuntimeError("WG-Easy не подтвердил запись I1–I5.")
++    return len(changed)
++
++
++def initialize_client_defaults():
++    """Called under the launcher's restore lock only after a healthy fresh start."""
++    try:
++        _apply(fresh=True)
++    except (OSError, sqlite3.Error, RuntimeError) as error:
++        raise RuntimeError(
++            f"Контейнер запущен, но шаблон I1–I5 не настроен. {error} "
++            "Проверьте через [5] → [4]. Повторно создавать VPN не нужно."
++        ) from error
++    print("[OK] Шаблон обфускации wg0 для новых клиентов готов (5/5).")
++
++
++def _can_manage():
++    return not is_wsl() and os.geteuid() == 0
++
++
++def manage_obfuscation():
++    if not _can_manage():
++        print("[БЛОК] Откройте AWGM через sudo на Ubuntu VPS.")
++        return False
++
++    try:
++        with closing(_connect("ro")) as db:
++            db.execute("BEGIN")
++            template, clients = _read(db)
++        filled = sum(bool(v and v.strip()) for v in template)
++        incomplete = sum(any(not v or not v.strip() for v in row) for row in clients.values())
++        print(f"  Шаблон wg0 — {filled}/5. Клиентов с полным набором — "
++              f"{len(clients) - incomplete} из {len(clients)}.")
++        if filled == 5 and not incomplete:
++            print("[OK] Все поля заполнены. Изменений нет.")
++            return True
++        if not confirm_action("ОБФУСКАЦИЯ КЛИЕНТОВ WG0", (
++            "Сохранить прежние I-поля в /root/awgm-I-*.json",
++            f"Сгенерировать недостающие поля шаблона ({5 - filled})",
++            f"Заполнить пустые поля клиентов из шаблона. Клиентов к обновлению — {incomplete}",
++            "Сохранить все заполненные поля. VPN продолжит работать",
++        )):
++            return False
++        with _restore_lock():
++            count = _apply(expected=(template, clients))
++        print(f"[OK] Шаблон wg0 готов (5/5). Обновлено клиентов — {count}.")
++        if count:
++            print("Заново скачайте и импортируйте профили обновлённых клиентов.")
++        return True
++    except (OSError, sqlite3.Error, RuntimeError) as error:
++        print("[ОШИБКА]", error)
++        return False
+diff --git a/modules/first_run.py b/modules/first_run.py
+index e280d66..7be7c3c 100644
+--- a/modules/first_run.py
++++ b/modules/first_run.py
+@@ -53,7 +53,7 @@ def first_run(image_archive):
+             raise RuntimeError("В комплекте нет проверенного архива образа WG-Easy")
+         check_target()
+         next_step = (
+-            "Создать и запустить новый VPN с готовым образом"
++            "Создать VPN из готового образа и настроить I1–I5 для новых клиентов"
+             if choice == "1" else
+             "Открыть мастер восстановления. Он запросит архив, ключ age и SHA-256"
+         )
+diff --git a/modules/new_vpn_patched.py b/modules/new_vpn_patched.py
+index 7e350d1..8edf578 100644
+--- a/modules/new_vpn_patched.py
++++ b/modules/new_vpn_patched.py
+@@ -13,6 +13,7 @@ import subprocess
+ import tempfile
+ from pathlib import Path
+ 
++from modules.awg_obfuscation import initialize_client_defaults
+ from modules.confirmation import confirm_action
+ from modules.new_vpn import (
+     _check_listen_port,
+@@ -112,7 +113,7 @@ def create_new_patched_vpn_lab(*, confirmed=False):
+                 "Проверить ранее собранный локальный образ с тремя патчами",
+                 f"Использовать {VPN_PORT}/UDP и панель 127.0.0.1:{PANEL_PORT}",
+                 "Не скачивать обычный образ WG-Easy и не менять Endpoint",
+-                "Подготовить новую конфигурацию и запустить контейнер",
++                "Запустить новый контейнер и настроить I1–I5 для новых клиентов",
+             ),
+         ):
+             print("[INFO] Operation cancelled")
+@@ -144,6 +145,7 @@ def create_new_patched_vpn_lab(*, confirmed=False):
+             ensure_udp_ports_free([VPN_PORT])
+             ensure_tcp_panel_port_free(PANEL_PORT)
+             _launch()
++            initialize_client_defaults()
+ 
+         print("[OK] New lab patched WG-Easy container confirmed healthy")
+         _check_listen_port()
+@@ -249,7 +251,7 @@ def create_new_patched_vpn():
+                 "Собрать WG-Easy 15.5.0 с проверенными патчами, если образ отсутствует",
+                 "Сборка требует Git, 12 ГиБ свободного диска и 3 ГиБ RAM + swap",
+                 f"Использовать {VPN_PORT}/UDP и панель 127.0.0.1:{PANEL_PORT}",
+-                "Подготовить конфигурацию и запустить новый VPN",
++                "Запустить новый VPN и настроить I1–I5 для новых клиентов",
+             ),
+         ):
+             return False
+diff --git a/modules/tui_navigation.py b/modules/tui_navigation.py
+index f901946..26a7e20 100644
+--- a/modules/tui_navigation.py
++++ b/modules/tui_navigation.py
+@@ -132,6 +132,7 @@ MENUS = {
+             ("1", "Согласовать UDP-порты (только новая установка без клиентов)", "#16"),
+             ("2", "Проверить и восстановить модуль AmneziaWG (DKMS)", "#13"),
+             ("3", "Удаление AWGM и VPN", ">uninstall"),
++            ("4", "Обфускация I1–I5 для клиентов WG-Easy", "@obfuscation"),
+         ],
+     ),
+     "uninstall": (
+@@ -415,7 +416,7 @@ def show_help(menu_id):
+             "РАБОТАЮЩИЙ VPN",
+             "[3] Резервные копии — создать копию или проверить архив.",
+             "[4] Состояние и диагностика — проверить сервер, контейнер и адрес.",
+-            "[5] Настройки и обслуживание — UDP-порты, DKMS и удаление.",
++            "[5] Настройки и обслуживание — UDP-порты, DKMS, удаление и обфускация.",
+             "[6] Веб-панель WG-Easy — открыть панель через SSH или HTTPS.",
+             "",
+             "0 — назад или выход. ? — помощь по открытому разделу.",
+@@ -482,6 +483,7 @@ def show_help(menu_id):
+             "[1] Согласуйте UDP-порты только для новой установки без клиентов.",
+             "[2] Проверьте DKMS, если после обновления ядра пропал AmneziaWG.",
+             "[3] Выберите, что удалить: AWGM, VPN или оба компонента.",
++            "[4] Проверьте шаблон I1–I5 и заполните пустые поля клиентов.",
+             "Перед изменением рабочего сервера создайте резервную копию.",
+         ),
+         "uninstall": (
+@@ -563,7 +565,7 @@ class NavigationSession:
+                 "@cloud_check", "@cloud_upload", "@cloud_list",
+                 "@cloud_setup", "@cloud_create_upload", "@panel_access",
+                 "@panel_https_enable", "@panel_https_disable", "@panel_https_domain",
+-                "@panel_external_proxy",
++                "@panel_external_proxy", "@obfuscation",
+                 "@remove_vpn_keep", "@remove_vpn_data",
+                 "@remove_manager", "@remove_all",
+             ):
