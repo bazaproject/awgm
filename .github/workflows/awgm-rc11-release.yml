@@ -1,0 +1,136 @@
+name: AWGM RC11 verified release
+
+on:
+  push:
+    branches: [release/awgm-1.0.0-rc.11]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the exact RC11 source overlay
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the RC10 foundation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc11"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$stage" "$out"
+          base="https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.10"
+          for name in awgm-bundle.tar install-awgm.sh wg-easy-patched-source.tar.gz; do
+            curl -fsSL --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 600 "$base/$name" -o "$stage/rc10-$name"
+          done
+          (cd "$stage" && printf '%s  %s\n' \
+            ac909fd60c32a5686b222108c33dd4e90d04a27ee773a747c9179ad22c73ef4c rc10-awgm-bundle.tar \
+            931e5570058ca768b0419ae735e6beb0f08eeff4aabb8a75ab7996c0bf40d56d rc10-install-awgm.sh \
+            0ca3f24271fbfaafff4c3fad530ca593cdf23de038340d2a545a8b6b612a137f rc10-wg-easy-patched-source.tar.gz | sha256sum --check)
+          tar -xf "$stage/rc10-awgm-bundle.tar" -C "$stage"
+          tar -xzf "$stage/awgm-source.tar.gz" -C "$stage"
+          test -f "$stage/awgm-source/manager.py"
+          test -f "$stage/wg-easy-image.tar.gz"
+          grep -Fq 'RELEASE_VERSION=' "$stage/rc10-install-awgm.sh"
+
+      - name: Apply exact reviewed AWGM changes and run unit tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc11"
+          for source in manager.py modules/tui_navigation.py modules/uninstall.py modules/system_awg_uninstall.py; do
+            install -D -m 0644 "$GITHUB_WORKSPACE/rc11/source/$source" "$stage/awgm-source/$source"
+            cmp "$GITHUB_WORKSPACE/rc11/source/$source" "$stage/awgm-source/$source"
+          done
+          cd "$stage/awgm-source"
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover \
+            -s "$GITHUB_WORKSPACE/rc11/tests" -p 'test_*.py' -v
+
+      - name: Create the versioned and hashed RC11 installer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc11"
+          out="$RUNNER_TEMP/release"
+          tar -C "$stage" -czf "$stage/awgm-source.tar.gz" awgm-source
+          tar -C "$stage" -cf "$out/awgm-bundle.tar" awgm-source.tar.gz wg-easy-image.tar.gz
+          export AWGM_BUNDLE_SHA256
+          AWGM_BUNDLE_SHA256="$(sha256sum "$out/awgm-bundle.tar" | cut -d' ' -f1)"
+          python3 - "$stage/rc10-install-awgm.sh" "$out/install-awgm.sh" <<'PY'
+          import os, sys
+          from pathlib import Path
+          raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+          edits = {
+              "RELEASE_VERSION='1.0.0-rc.10'": "RELEASE_VERSION='1.0.0-rc.11'",
+              "BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.10/awgm-bundle.tar'":
+                  "BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.11/awgm-bundle.tar'",
+          }
+          for old, new in edits.items():
+              if raw.count(old) != 1:
+                  raise SystemExit("Unexpected RC10 installer content: " + old)
+              raw = raw.replace(old, new)
+          import re
+          raw, matches = re.subn(
+              r"^BUNDLE_SHA256='[a-f0-9]{64}'$",
+              "BUNDLE_SHA256='" + os.environ["AWGM_BUNDLE_SHA256"] + "'",
+              raw, flags=re.MULTILINE,
+          )
+          if matches != 1:
+              raise SystemExit("Unrecognized bundle hash field")
+          Path(sys.argv[2]).write_text(raw, encoding="utf-8")
+          PY
+          bash -n "$out/install-awgm.sh"
+          cp "$stage/rc10-wg-easy-patched-source.tar.gz" "$out/wg-easy-patched-source.tar.gz"
+          (cd "$out" && sha256sum install-awgm.sh awgm-bundle.tar wg-easy-patched-source.tar.gz >SHA256SUMS && sha256sum --check SHA256SUMS)
+          tar -xOf "$out/awgm-bundle.tar" awgm-source.tar.gz |
+            tar -tzf - | grep -Fx 'awgm-source/modules/system_awg_uninstall.py'
+
+      - name: Smoke-test a clean install and both menu choices
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          out="$RUNNER_TEMP/release"
+          bash "$out/install-awgm.sh" --check --bundle "$out/awgm-bundle.tar"
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo -n sed -i 's|http://archive.ubuntu.com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          printf 'INSTALL\n0\n0\n' | sudo -n bash "$out/install-awgm.sh" --bundle "$out/awgm-bundle.tar" >"$RUNNER_TEMP/install.log"
+          test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.11'
+          printf '5\n3\n0\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/menu.log"
+          grep -F '[1] Удалить менеджер' "$RUNNER_TEMP/menu.log"
+          grep -F '[2] Удалить AmneziaWG и менеджер' "$RUNNER_TEMP/menu.log"
+          printf '5\n3\n2\nCANCEL\n0\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/cancel.log"
+          grep -F 'Для подтверждения введите УДАЛИТЬ AWG' "$RUNNER_TEMP/cancel.log"
+          grep -F 'Удаление отменено' "$RUNNER_TEMP/cancel.log"
+          test -f /opt/awg-easy-manager/manager.py
+          test -L /usr/local/bin/awgm
+          echo '[OK] RC11 installed and full removal was safely cancelled.'
+
+      - name: Publish RC11 to the public AWGM releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          out="$RUNNER_TEMP/release"
+          gh release view v1.0.0-rc.11 --repo bazaproject/awgm >/dev/null 2>&1 && {
+            echo '[FAIL] RC11 already exists; refusing to overwrite immutable assets.' >&2
+            exit 1
+          }
+          gh release create v1.0.0-rc.11 \
+            "$out/install-awgm.sh" \
+            "$out/awgm-bundle.tar" \
+            "$out/SHA256SUMS" \
+            "$out/wg-easy-patched-source.tar.gz" \
+            --repo bazaproject/awgm \
+            --target "$GITHUB_SHA" \
+            --title 'AWGM v1.0.0-rc.11 — безопасное удаление' \
+            --notes-file "$GITHUB_WORKSPACE/rc11/RELEASE_NOTES.md" \
+            --prerelease
+          echo '[OK] Published https://github.com/bazaproject/awgm/releases/tag/v1.0.0-rc.11'
