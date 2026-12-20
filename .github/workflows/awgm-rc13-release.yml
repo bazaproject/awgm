@@ -147,8 +147,8 @@ jobs:
           sudo -n grep -Fx 'VPN_MUST_SURVIVE' /opt/wg-easy/data/update-sentinel
           printf '5\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/updated-menu.log"
           grep -F '[5] Обновить менеджер' "$RUNNER_TEMP/updated-menu.log"
-          grep -F '[4] Локальные сети и проверка доступа' "$RUNNER_TEMP/updated-menu.log"
           printf '4\n4\n0\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/lan-menu.log"
+          grep -F '[4] Локальные сети и проверка доступа' "$RUNNER_TEMP/lan-menu.log"
           grep -F '[1] Подготовить настройки подсетей' "$RUNNER_TEMP/lan-menu.log"
           grep -F '[2] Проверить IP-адрес и TCP-порт' "$RUNNER_TEMP/lan-menu.log"
           echo '[OK] LAN submenu works, old manager saved, VPN data untouched'
