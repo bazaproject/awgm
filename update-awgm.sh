@@ -26,4 +26,4 @@ printf '%s  %s\n' \
         exit 1
     }
 echo '[OK] Автономный обновлятор AWGM проверен по SHA-256.'
-exec /usr/bin/python3 -I -B "$work/update-awgm.py"
+/usr/bin/python3 -I -B "$work/update-awgm.py"
