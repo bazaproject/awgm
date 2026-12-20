@@ -16,12 +16,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Confirm that the permanent installer equals verified RC11 asset
+      - name: Confirm that the permanent installer equals verified RC12 asset
         shell: bash
         run: |
           set -Eeuo pipefail
           bash -n install-awgm.sh
-          printf '%s  %s\n' 3751b69d4e070799e582dbbbdf3a7356093986988f3d37883cc9e1b7c7c27870 install-awgm.sh | sha256sum --check
-          grep -Fx "RELEASE_VERSION='1.0.0-rc.11'" install-awgm.sh
-          grep -Fx "BUNDLE_SHA256='ac947e2fde6bcc74909ace5aa659d2a390cd8f1d83506ec2d1bf83681c1c9047'" install-awgm.sh
-          echo '[OK] Permanent link points to byte-identical verified RC11 installer.'
+          printf '%s  %s\n' 4ed1f50b2525e94e642e384c8169efef4651f50503dca64557facef39e213675 install-awgm.sh | sha256sum --check
+          grep -Fx "RELEASE_VERSION='1.0.0-rc.12'" install-awgm.sh
+          grep -Fx "BUNDLE_SHA256='413ad58602e6e8ffa5727dd0aad60069b2c0c5fc3f04457b6593c614a70d4ae8'" install-awgm.sh
+          echo '[OK] Permanent link points to byte-identical verified RC12 installer.'
