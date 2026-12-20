@@ -144,7 +144,7 @@ jobs:
           print("[OK] Previous version backed up:",previous)
           PY
           test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.12'
-          grep -Fx 'VPN_MUST_SURVIVE' /opt/wg-easy/data/update-sentinel
+          sudo -n grep -Fx 'VPN_MUST_SURVIVE' /opt/wg-easy/data/update-sentinel
           printf '5\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/updated-menu.log"
           grep -F '[5] Обновить менеджер' "$RUNNER_TEMP/updated-menu.log"
           echo '[OK] New menu works, old manager saved, VPN data untouched'
