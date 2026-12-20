@@ -1,0 +1,174 @@
+name: AWGM RC13 manager-only update and verified release
+
+on:
+  push:
+    branches: [release/awgm-1.0.0-rc.13]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download verified RC12 foundation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc13"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$stage" "$out"
+          base="https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.12"
+          for name in awgm-bundle.tar install-awgm.sh wg-easy-patched-source.tar.gz; do
+            curl -fsSL --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 600 "$base/$name" -o "$stage/rc12-$name"
+          done
+          (cd "$stage" && printf '%s  %s\n' \
+            413ad58602e6e8ffa5727dd0aad60069b2c0c5fc3f04457b6593c614a70d4ae8 rc12-awgm-bundle.tar \
+            4ed1f50b2525e94e642e384c8169efef4651f50503dca64557facef39e213675 rc12-install-awgm.sh \
+            0ca3f24271fbfaafff4c3fad530ca593cdf23de038340d2a545a8b6b612a137f rc12-wg-easy-patched-source.tar.gz | sha256sum --check)
+          tar -xf "$stage/rc12-awgm-bundle.tar" -C "$stage"
+          tar -xzf "$stage/awgm-source.tar.gz" -C "$stage"
+          test -f "$stage/awgm-source/manager.py"
+          test -f "$stage/wg-easy-image.tar.gz"
+
+      - name: Test updater and build small manager archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc13"
+          out="$RUNNER_TEMP/release"
+          for file in manager.py modules/tui_navigation.py modules/lan_access.py; do
+            install -D -m 0644 "$GITHUB_WORKSPACE/rc13/source/$file" "$stage/awgm-source/$file"
+            cmp "$GITHUB_WORKSPACE/rc13/source/$file" "$stage/awgm-source/$file"
+          done
+          cd "$stage/awgm-source"
+          python3 -B -m unittest discover -s "$GITHUB_WORKSPACE/rc13/tests" -p 'test_*.py' -v
+          target="$stage/awgm-manager"
+          mkdir -p "$target"
+          cp -R modules templates patches "$target/"
+          install -m 0644 manager.py "$target/manager.py"
+          printf '%s\n' '1.0.0-rc.13' >"$target/VERSION"
+          cat >"$target/awg-manager" <<'EOF'
+          #!/bin/sh
+          if [ "$(id -u)" -ne 0 ]; then
+              exec /usr/bin/sudo /usr/bin/python3 /opt/awg-easy-manager/manager.py "$@"
+          fi
+          exec /usr/bin/python3 /opt/awg-easy-manager/manager.py "$@"
+          EOF
+          test -z "$(find "$target" -type l -print -quit)"
+          chmod -R u=rwX,go=rX "$target"
+          chmod 0755 "$target/awg-manager"
+          tar -C "$stage" -czf "$out/awgm-manager.tar.gz" awgm-manager
+          cp "$stage/awgm-source/modules/manager_update.py" "$out/update-awgm.py"
+          python3 -B - "$stage/awgm-source" "$out/awgm-manager.tar.gz" <<'PY'
+          import sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0,sys.argv[1])
+          from modules.manager_update import _unpack, _check_staged_menu
+          with tempfile.TemporaryDirectory() as dest:
+              _unpack(Path(sys.argv[2]).read_bytes(), Path(dest), "1.0.0-rc.13")
+              _check_staged_menu(Path(dest))
+          print("[OK] Real manager archive passed strict unpack and menu checks")
+          PY
+
+      - name: Package complete RC13 installer and verify hashes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc13"
+          out="$RUNNER_TEMP/release"
+          tar -C "$stage" -czf "$stage/awgm-source.tar.gz" awgm-source
+          tar -C "$stage" -cf "$out/awgm-bundle.tar" awgm-source.tar.gz wg-easy-image.tar.gz
+          export BUNDLE_SHA
+          BUNDLE_SHA="$(sha256sum "$out/awgm-bundle.tar" | cut -d' ' -f1)"
+          python3 - "$stage/rc12-install-awgm.sh" "$out/install-awgm.sh" <<'PY'
+          import os,re,sys
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_text(encoding="utf-8")
+          edits={
+              "RELEASE_VERSION='1.0.0-rc.12'":"RELEASE_VERSION='1.0.0-rc.13'",
+              "BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.12/awgm-bundle.tar'":
+                  "BUNDLE_URL='https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.13/awgm-bundle.tar'",
+          }
+          for old,new in edits.items():
+              if raw.count(old)!=1:
+                  raise SystemExit("Unrecognized base installer field: "+old)
+              raw=raw.replace(old,new)
+          raw,n=re.subn(r"^BUNDLE_SHA256='[a-f0-9]{64}'$",
+              "BUNDLE_SHA256='"+os.environ["BUNDLE_SHA"]+"'",raw,flags=re.M)
+          if n!=1:
+              raise SystemExit("Unrecognized SHA field")
+          Path(sys.argv[2]).write_text(raw,encoding="utf-8")
+          PY
+          bash -n "$out/install-awgm.sh"
+          cp "$stage/rc12-wg-easy-patched-source.tar.gz" "$out/wg-easy-patched-source.tar.gz"
+          (cd "$out" && sha256sum install-awgm.sh awgm-bundle.tar awgm-manager.tar.gz update-awgm.py wg-easy-patched-source.tar.gz >SHA256SUMS && sha256sum --check SHA256SUMS)
+          tar -xOf "$out/awgm-bundle.tar" awgm-source.tar.gz | tar -tzf - | grep -Fx 'awgm-source/modules/manager_update.py'
+
+      - name: Upgrade installed RC12 on isolated runner without touching VPN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/awgm-rc13"
+          out="$RUNNER_TEMP/release"
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo -n sed -i 's|http://archive.ubuntu.com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          test ! -e /opt/awg-easy-manager
+          bash "$stage/rc12-install-awgm.sh" --check --bundle "$stage/rc12-awgm-bundle.tar"
+          printf 'INSTALL\n0\n0\n' | sudo -n bash "$stage/rc12-install-awgm.sh" --bundle "$stage/rc12-awgm-bundle.tar" >"$RUNNER_TEMP/install-rc12.log"
+          test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.12'
+          sudo -n install -d -m 0700 /opt/wg-easy/data
+          printf 'VPN_MUST_SURVIVE\n' | sudo -n tee /opt/wg-easy/data/update-sentinel >/dev/null
+          sudo -n python3 -I -B - "$stage/awgm-source" "$out/awgm-manager.tar.gz" <<'PY'
+          import sys,hashlib
+          from pathlib import Path
+          from unittest.mock import patch
+          sys.path.insert(0,sys.argv[1])
+          from modules import manager_update
+          raw=Path(sys.argv[2]).read_bytes()
+          with patch.object(manager_update,"_read_https",return_value=raw):
+              previous=manager_update._perform_update(
+                  "1.0.0-rc.12","1.0.0-rc.13",
+                  "https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.13/awgm-manager.tar.gz",
+                  hashlib.sha256(raw).hexdigest(),len(raw))
+          assert previous.is_dir()
+          assert previous.stat().st_mode & 0o777 == 0o700
+          assert (previous/"VERSION").read_text().strip() == "1.0.0-rc.12"
+          print("[OK] Previous version backed up:",previous)
+          PY
+          test "$(cat /opt/awg-easy-manager/VERSION)" = '1.0.0-rc.13'
+          sudo -n grep -Fx 'VPN_MUST_SURVIVE' /opt/wg-easy/data/update-sentinel
+          printf '5\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/updated-menu.log"
+          grep -F '[5] Обновить менеджер' "$RUNNER_TEMP/updated-menu.log"
+          grep -F '[4] Локальные сети и проверка доступа' "$RUNNER_TEMP/updated-menu.log"
+          printf '4\n4\n0\n0\n0\n' | sudo -n /usr/local/bin/awgm >"$RUNNER_TEMP/lan-menu.log"
+          grep -F '[1] Подготовить настройки подсетей' "$RUNNER_TEMP/lan-menu.log"
+          grep -F '[2] Проверить IP-адрес и TCP-порт' "$RUNNER_TEMP/lan-menu.log"
+          echo '[OK] LAN submenu works, old manager saved, VPN data untouched'
+
+      - name: Publish validated RC13 release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          out="$RUNNER_TEMP/release"
+          gh release view v1.0.0-rc.13 --repo bazaproject/awgm >/dev/null 2>&1 && {
+            echo '[FAIL] RC13 already exists. Never overwrite published assets.' >&2
+            exit 1
+          }
+          gh release create v1.0.0-rc.13 \
+            "$out/install-awgm.sh" "$out/awgm-bundle.tar" \
+            "$out/awgm-manager.tar.gz" "$out/update-awgm.py" \
+            "$out/SHA256SUMS" "$out/wg-easy-patched-source.tar.gz" \
+            --repo bazaproject/awgm --target "$GITHUB_SHA" \
+            --title 'AWGM v1.0.0-rc.13 — безопасное обновление' \
+            --notes-file "$GITHUB_WORKSPACE/rc13/RELEASE_NOTES.md" --prerelease
+          echo '[OK] RC13 published'
