@@ -1,0 +1,64 @@
+name: Publish AWGM RC17 AWG 3.1 prerelease
+on:
+  push:
+    branches: [release/awgm-1.0.0-rc.17-awg31]
+permissions:
+  contents: write
+concurrency:
+  group: awgm-rc17-publication
+  cancel-in-progress: false
+
+jobs:
+  package-and-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Assemble from verified RC14 bundle and approved AWG 3.1 changes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          base=https://github.com/bazaproject/awgm/releases/download/v1.0.0-rc.14
+          work="$RUNNER_TEMP/rc17"
+          out="$RUNNER_TEMP/awgm-release"
+          mkdir -p "$work" "$out"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$base/awgm-bundle.tar" -o "$work/rc14.tar"
+          printf '%s  %s\n' c917ff121da44cd001ddb539e258ff388646ebdbc435b9d160113bdb7e40c5c1 "$work/rc14.tar" | sha256sum --check
+          tar -xf "$work/rc14.tar" -C "$work" awgm-source.tar.gz wg-easy-image.tar.gz
+          tar -xzf "$work/awgm-source.tar.gz" -C "$work"
+          source="$work/awgm-source"
+          for file in awg_obfuscation.py first_run.py new_vpn_patched.py; do
+            cp "release-rc17/modules/$file" "$source/modules/$file"
+          done
+          cp release-rc17/bootstrap.sh "$source/bootstrap.sh"
+          mkdir -p "$source/scripts"
+          cp release-rc17/scripts/package_install_release.sh "$source/scripts/"
+          git -C "$source" init -q
+          git -C "$source" add .
+          git -C "$source" -c user.name='AWGM release' -c user.email='release@users.noreply.github.com' commit -qm 'RC14 source plus AWG 3.1 profile from 0ee01c18810946e224b42a3fc00487081f87b6ae'
+          commit=$(git -C "$source" rev-parse HEAD)
+          bash "$source/scripts/package_install_release.sh" 1.0.0-rc.17 "$commit" "$work/wg-easy-image.tar.gz" "$out"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$base/wg-easy-patched-source.tar.gz" -o "$out/wg-easy-patched-source.tar.gz"
+          printf '%s  %s\n' 8f9f0085d0b8f2290aea6ee04588995147e534cf2e2f26a356d6b30c758c697c "$out/wg-easy-patched-source.tar.gz" | sha256sum --check
+          cd "$out"
+          sha256sum wg-easy-patched-source.tar.gz >>SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish new prerelease without a live VPS test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/awgm-release"
+          gh release create v1.0.0-rc.17 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --prerelease --title "AWGM 1.0.0-rc.17 — AmneziaWG 3.1" \
+            --notes-file "$GITHUB_WORKSPACE/release-rc17/RELEASE.md" \
+            awgm-bundle.tar awgm-manager.tar.gz install-awgm.sh SHA256SUMS update-awgm.py wg-easy-patched-source.tar.gz
+          gh release edit v1.0.0-rc.17 --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view v1.0.0-rc.17 --repo "$GITHUB_REPOSITORY" --json url,tagName,isPrerelease,isDraft,assets
